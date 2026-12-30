@@ -1,0 +1,101 @@
+name: Avrea vs GitHub Full test-core Benchmark (Tauri)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Benchmark phase label (cold / warm)"
+        type: string
+        default: "cold"
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CROSS_REV: 51f46f296253d8122c927c5bb933e3c4f27cc317
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: "test (${{ matrix.provider }}, ${{ matrix.platform.target }}, ${{ matrix.features.key }})"
+    runs-on: ${{ matrix.provider == 'avrea' && matrix.platform.av_os || matrix.platform.gh_os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [github, avrea]
+        platform:
+          - { target: x86_64-pc-windows-msvc, gh_os: windows-2025, av_os: avrea-windows-2025-4-vcpu, toolchain: '1.92', cargo: cargo, command: test }
+          - { target: x86_64-unknown-linux-gnu, gh_os: ubuntu-24.04, av_os: avrea-ubuntu-24.04-4-vcpu, toolchain: '1.92', cargo: cargo, command: test }
+          - { target: aarch64-apple-darwin, gh_os: macos-latest, av_os: avrea-macos-26-8-vcpu, toolchain: '1.92', cargo: cargo, command: test }
+          - { target: aarch64-apple-ios, gh_os: macos-latest, av_os: avrea-macos-26-8-vcpu, toolchain: '1.92', cargo: cargo, command: build }
+          - { target: aarch64-linux-android, gh_os: ubuntu-24.04, av_os: avrea-ubuntu-24.04-4-vcpu, toolchain: '1.92', cargo: cross, command: build }
+        features:
+          - { args: --no-default-features, key: no-default }
+          - { args: --all-features, key: all }
+
+    steps:
+      - name: Print runner hardware & OS
+        shell: bash
+        run: |
+          echo "=== PHASE: ${{ inputs.phase }} | PROVIDER: ${{ matrix.provider }} | TARGET: ${{ matrix.platform.target }} (${{ matrix.features.key }}) ==="
+          uname -a
+          if [ -f /etc/os-release ]; then grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release || true; fi
+          if command -v lscpu >/dev/null 2>&1; then lscpu | grep -E 'Model name|CPU\(s\):' || true; fi
+          if command -v sysctl >/dev/null 2>&1; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize 2>/dev/null || true; fi
+
+      - uses: actions/checkout@v7
+
+      - name: install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.platform.toolchain }}
+          targets: ${{ matrix.platform.target }}
+
+      - name: install Linux dependencies
+        if: contains(matrix.platform.target, 'unknown-linux')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y webkit2gtk-4.1 libayatana-appindicator3-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.provider }}-${{ matrix.platform.target }}
+          save-if: ${{ github.ref == 'refs/heads/dev' && matrix.features.key == 'all' }}
+
+      - name: restore cross
+        if: ${{ matrix.platform.cargo == 'cross' }}
+        id: cross-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.tool_cache }}/cross
+          key: cross-${{ matrix.provider }}-${{ runner.os }}-${{ env.CROSS_REV }}
+
+      - name: install cross
+        if: ${{ matrix.platform.cargo == 'cross' && steps.cross-cache.outputs.cache-hit != 'true' }}
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev ${{ env.CROSS_REV }} --locked --root ${{ runner.tool_cache }}/cross
+
+      - name: add cross to PATH
+        if: ${{ matrix.platform.cargo == 'cross' }}
+        run: echo "${{ runner.tool_cache }}/cross/bin" >> $GITHUB_PATH
+
+      - name: test tauri-utils
+        run: ${{ matrix.platform.cargo }} ${{ matrix.platform.command }} --target ${{ matrix.platform.target }} ${{ matrix.features.args }} ${{ matrix.platform.command == 'build' && '--lib --bins --tests' || '' }} --manifest-path crates/tauri-utils/Cargo.toml
+
+      - name: run acl-tests
+        if: ${{ matrix.features.key != 'no-default' && matrix.platform.command == 'test' }}
+        run: ${{ matrix.platform.cargo }} test --target ${{ matrix.platform.target }} ${{ matrix.features.args }} --manifest-path crates/tests/acl/Cargo.toml
+
+      - name: test tauri
+        run: ${{ matrix.platform.cargo }} ${{ matrix.features.key == 'no-default' && 'check' || matrix.platform.command }} --target ${{ matrix.platform.target }} ${{ matrix.features.args }} --manifest-path crates/tauri/Cargo.toml
+
+      - name: test tauri-runtime-wry
+        run: ${{ matrix.platform.cargo }} ${{ matrix.platform.command }} --target ${{ matrix.platform.target }} ${{ matrix.features.args }} ${{ matrix.platform.command == 'build' && '--lib --bins --tests' || '' }} --manifest-path crates/tauri-runtime-wry/Cargo.toml
+
+      - name: test tauri examples
+        if: ${{ matrix.features.key != 'no-default' && matrix.platform.command == 'test' }}
+        run: |
+          ${{ matrix.platform.cargo }} test --target ${{ matrix.platform.target }} ${{ matrix.features.args }} --examples --manifest-path crates/tauri/Cargo.toml
+          ${{ matrix.platform.cargo }} test --target ${{ matrix.platform.target }} ${{ matrix.features.args }} --manifest-path examples/api/src-tauri/Cargo.toml
