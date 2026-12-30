@@ -7,6 +7,10 @@ on:
         description: "Benchmark phase label (cold / warm)"
         type: string
         default: "cold"
+      providers:
+        description: "Providers to run: both, avrea, or github"
+        type: string
+        default: "both"
 
 env:
   RUST_BACKTRACE: 1
@@ -25,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        provider: [github, avrea]
+        provider: ${{ fromJSON(inputs.providers == 'avrea' && '["avrea"]' || inputs.providers == 'github' && '["github"]' || '["github","avrea"]') }}
         platform:
           - { target: x86_64-pc-windows-msvc, gh_os: windows-2025, av_os: avrea-windows-2025-4-vcpu, toolchain: '1.92', cargo: cargo, command: test }
           - { target: x86_64-unknown-linux-gnu, gh_os: ubuntu-24.04, av_os: avrea-ubuntu-24.04-4-vcpu, toolchain: '1.92', cargo: cargo, command: test }
