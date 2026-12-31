@@ -1,0 +1,86 @@
+name: Avrea vs GitHub test-android Benchmark (Tauri)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "cold / warm"
+        type: string
+        default: "cold"
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: "${{ matrix.cfg.name }} (${{ matrix.cfg.provider }})"
+    runs-on: ${{ matrix.cfg.runs_on }}
+    timeout-minutes: 28
+
+    strategy:
+      fail-fast: false
+      matrix:
+        cfg:
+          - { name: Linux,   provider: github, runs_on: ubuntu-latest }
+          - { name: Windows, provider: github, runs_on: windows-latest }
+          - { name: Linux,   provider: avrea,  runs_on: avrea-ubuntu-24.04-4-vcpu }
+          - { name: Windows, provider: avrea,  runs_on: avrea-windows-2025-4-vcpu }
+          - { name: macOS,   provider: avrea,  runs_on: avrea-macos-26-8-vcpu }
+
+    steps:
+      - name: Diagnostics
+        shell: bash
+        run: |
+          echo "=== PHASE: ${{ inputs.phase }} | PROVIDER: ${{ matrix.cfg.provider }} | OS: ${{ matrix.cfg.name }} ==="
+          uname -a
+          echo "ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-<unset>}"
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+
+      - uses: actions/checkout@v7
+
+      - name: install Rust 1.92
+        uses: dtolnay/rust-toolchain@1.92
+
+      - run: npm i -g --force corepack
+      - name: setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: 'pnpm'
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: gradle
+
+      - name: use the preinstalled NDK
+        shell: bash
+        run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.cfg.provider }}-test-android
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+
+      - name: build and install CLI
+        run: cargo install tauri-cli --path ./crates/tauri-cli/ --locked --debug --target-dir target
+
+      - run: pnpm i --frozen-lockfile
+
+      - name: build Tauri API
+        working-directory: ./packages/api
+        run: pnpm build
+
+      - name: init Android Studio project
+        working-directory: ./examples/api
+        run: cargo tauri android init
+
+      - name: build APK
+        working-directory: ./examples/api
+        run: cargo tauri android build
