@@ -1,0 +1,115 @@
+name: Avrea vs GitHub test-cef-e2e Benchmark (Tauri v3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "cold / warm"
+        type: string
+        default: "cold"
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: "${{ matrix.cfg.name }} (${{ matrix.cfg.provider }})"
+    runs-on: ${{ matrix.cfg.runs_on }}
+    timeout-minutes: 28
+
+    strategy:
+      fail-fast: false
+      matrix:
+        cfg:
+          - { name: Linux,   provider: github, runs_on: ubuntu-latest,             os_key: ubuntu-latest }
+          - { name: Windows, provider: github, runs_on: windows-latest,            os_key: windows-latest }
+          - { name: Linux,   provider: avrea,  runs_on: avrea-ubuntu-24.04-4-vcpu, os_key: ubuntu-latest }
+          - { name: Windows, provider: avrea,  runs_on: avrea-windows-2025-4-vcpu, os_key: windows-latest }
+          - { name: macOS,   provider: avrea,  runs_on: avrea-macos-26-8-vcpu,     os_key: macos-latest }
+
+    steps:
+      - name: Diagnostics
+        shell: bash
+        run: |
+          echo "=== PHASE: ${{ inputs.phase }} | PROVIDER: ${{ matrix.cfg.provider }} | OS: ${{ matrix.cfg.name }} ==="
+          uname -a
+
+      - uses: actions/checkout@v7
+        with:
+          repository: tauri-apps/tauri
+          ref: cb14e64e6fc3ecbfa5a76d60fd888baa9bd055a0
+
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - run: npm i -g --force corepack
+      - name: setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          cache: 'pnpm'
+
+      - name: install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libgtk-4-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            xvfb \
+            fluxbox
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cef-${{ matrix.cfg.provider }}-${{ matrix.cfg.os_key }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+
+      - name: resolve CEF version
+        id: cef-version
+        shell: bash
+        run: |
+          version=$(sed -nE 's/^cef = .*version = "=?([^"]+)".*/\1/p' crates/tauri-runtime-cef/Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "could not resolve the cef crate version from crates/tauri-runtime-cef/Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "CEF_PATH=${USERPROFILE:-$HOME}/.cache/tauri-cef" >> "$GITHUB_ENV"
+
+      - name: cache CEF
+        uses: actions/cache@v5.0.3
+        with:
+          path: ~/.cache/tauri-cef
+          key: cef-e2e-${{ matrix.cfg.provider }}-${{ matrix.cfg.os_key }}-${{ steps.cef-version.outputs.version }}
+
+      - name: install dependencies
+        run: pnpm i --frozen-lockfile
+
+      - name: build @tauri-apps/cli
+        run: pnpm build:cli
+
+      - name: allow unprivileged user namespaces (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: run e2e tests (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        run: |
+          xvfb-run --auto-servernum -- bash -c '
+            fluxbox >/dev/null 2>&1 &
+            sleep 1
+            pnpm test:cef-e2e
+          '
+
+      - name: run e2e tests (Windows, macOS)
+        if: runner.os != 'Linux'
+        timeout-minutes: 20
+        run: pnpm test:cef-e2e
