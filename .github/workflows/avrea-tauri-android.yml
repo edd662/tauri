@@ -7,6 +7,10 @@ on:
         description: "cold / warm"
         type: string
         default: "cold"
+      include_macos:
+        description: "true / false"
+        type: string
+        default: "false"
 
 env:
   RUST_BACKTRACE: 1
@@ -29,7 +33,6 @@ jobs:
           - { name: Windows, provider: github, runs_on: windows-latest }
           - { name: Linux,   provider: avrea,  runs_on: avrea-ubuntu-24.04-4-vcpu }
           - { name: Windows, provider: avrea,  runs_on: avrea-windows-2025-4-vcpu }
-          - { name: macOS,   provider: avrea,  runs_on: avrea-macos-26-8-vcpu }
 
     steps:
       - name: Diagnostics
