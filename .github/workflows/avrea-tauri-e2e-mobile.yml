@@ -1,0 +1,199 @@
+name: Avrea vs GitHub Mobile E2E Benchmark (Tauri)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Benchmark phase label (cold / warm)"
+        type: string
+        default: "cold"
+      providers:
+        description: "Providers to run: both, avrea, or github"
+        type: string
+        default: "both"
+      targets:
+        description: "Targets to run: both, ios, or android"
+        type: string
+        default: "both"
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    if: ${{ inputs.targets == 'both' || inputs.targets == 'android' }}
+    name: "android (${{ matrix.provider }})"
+    runs-on: ${{ matrix.provider == 'avrea' && 'avrea-ubuntu-24.04-4-vcpu' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: ${{ fromJSON(inputs.providers == 'avrea' && '["avrea"]' || inputs.providers == 'github' && '["github"]' || '["github","avrea"]') }}
+    env:
+      E2E_ANDROID_TARGET: x86_64
+
+    steps:
+      - name: Diagnostics (hardware & Android preinstalls)
+        run: |
+          echo "=== PHASE: ${{ inputs.phase }} | PROVIDER: ${{ matrix.provider }} | JOB: android ==="
+          uname -a
+          lscpu | grep -E 'Model name|CPU\(s\):' || true
+          ls -la /dev/kvm || echo "NO /dev/kvm"
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+          echo "ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-<unset>}"
+          which sdkmanager emulator adb || true
+
+      - uses: actions/checkout@v7
+
+      - name: install Rust 1.92
+        uses: dtolnay/rust-toolchain@1.92
+        with:
+          targets: x86_64-linux-android
+
+      - run: npm i -g --force corepack
+      - name: setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          cache: 'pnpm'
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: gradle
+
+      - name: use the preinstalled NDK
+        run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.provider }}-api-e2e-android
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+
+      - name: install dependencies
+        run: pnpm i --frozen-lockfile
+
+      - name: build @tauri-apps/api
+        run: pnpm build:api
+
+      - name: build @tauri-apps/cli
+        run: pnpm build:cli:debug
+
+      - name: build the APK
+        working-directory: ./examples/api
+        run: |
+          pnpm tauri android init --ci --skip-targets-install
+          pnpm tauri android build --debug --apk --target $E2E_ANDROID_TARGET
+
+      - name: run e2e tests
+        uses: reactivecircus/android-emulator-runner@v2
+        timeout-minutes: 20
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: E2E_SKIP_BUILD=1 E2E_SPEC_RETRIES=1 pnpm test:api-e2e:android
+
+  ios:
+    if: ${{ inputs.targets == 'both' || inputs.targets == 'ios' }}
+    name: "ios (${{ matrix.provider }})"
+    runs-on: ${{ matrix.provider == 'avrea' && 'avrea-macos-26-8-vcpu' || 'macos-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: ${{ fromJSON(inputs.providers == 'avrea' && '["avrea"]' || inputs.providers == 'github' && '["github"]' || '["github","avrea"]') }}
+
+    steps:
+      - name: Diagnostics (hardware & Xcode/Simulators)
+        run: |
+          echo "=== PHASE: ${{ inputs.phase }} | PROVIDER: ${{ matrix.provider }} | JOB: ios ==="
+          uname -a
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize 2>/dev/null || true
+          xcodebuild -version || true
+          xcrun simctl list runtimes available || true
+
+      - uses: actions/checkout@v7
+
+      - name: install Rust 1.92
+        uses: dtolnay/rust-toolchain@1.92
+        with:
+          targets: aarch64-apple-ios-sim
+
+      - run: npm i -g --force corepack
+      - name: setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          cache: 'pnpm'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.provider }}-api-e2e-ios
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+
+      - name: install dependencies
+        run: pnpm i --frozen-lockfile
+
+      - name: boot the iOS simulator
+        run: |
+          udid=$(xcrun simctl list devices available --json | jq -r '
+            .devices
+            | to_entries
+            | map(select(.key | contains(".iOS-")))
+            | sort_by(.key | capture("iOS-(?<major>[0-9]+)-(?<minor>[0-9]+)") | [(.major | tonumber), (.minor | tonumber)])
+            | reverse
+            | map(.value[] | select(.isAvailable and ((.deviceTypeIdentifier // .name) | contains("iPhone"))))
+            | .[0].udid
+          ')
+          echo "booting $udid"
+          xcrun simctl boot "$udid"
+          echo "E2E_IOS_DEVICE=$udid" >> "$GITHUB_ENV"
+
+      - name: download WebDriverAgent
+        working-directory: ./packages/api-e2e
+        env:
+          APPIUM_HOME: ${{ github.workspace }}/packages/api-e2e
+        run: |
+          pnpm exec appium driver run xcuitest download-wda -- --outdir "$RUNNER_TEMP/wda" --platform iOS --kind sim
+          echo "E2E_IOS_WDA=$RUNNER_TEMP/wda/WebDriverAgentRunner-Runner.app" >> "$GITHUB_ENV"
+
+      - name: build @tauri-apps/api
+        run: pnpm build:api
+
+      - name: build @tauri-apps/cli
+        run: pnpm build:cli:debug
+
+      - name: build the simulator app
+        working-directory: ./examples/api
+        run: |
+          pnpm tauri ios init --ci --skip-targets-install
+          pnpm tauri ios build --debug --target aarch64-sim --no-sign
+
+      - name: wait for the simulator
+        run: xcrun simctl bootstatus "$E2E_IOS_DEVICE" -b
+
+      - name: run e2e tests
+        timeout-minutes: 20
+        env:
+          E2E_SKIP_BUILD: '1'
+          E2E_SPEC_RETRIES: '1'
+        run: pnpm test:api-e2e:ios
